@@ -1,0 +1,87 @@
+# Пример конфигурации Nginx для сайта-портфолио и FAQ-ассистента.
+#
+# Схема: uvicorn слушает 127.0.0.1:8000 и наружу не смотрит; Nginx принимает
+# HTTPS и проксирует всё в приложение. Тогда:
+#   * сертификат Let's Encrypt выпускается и обновляется Nginx'ом;
+#   * приложение не знает, что такое HTTPS, и это правильно — оно не должно
+#     заниматься шифрованием в рамках одного небольшого сервиса;
+#   * X-Forwarded-For заполняет именно Nginx, а не клиент, — на этом держится
+#     ограничение частоты запросов в backend/rate_limit.py.
+#
+# Использование:
+#   1. замените portfolio.example.com на свой домен;
+#   2. положите файл в /etc/nginx/sites-available/ и сделайте symlink в
+#      sites-enabled;
+#   3. certbot --nginx -d portfolio.example.com  (сертификат и HTTPS-блок
+#      certbot допишет сам);
+#   4. nginx -t && systemctl reload nginx.
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name portfolio.example.com;
+
+    # ACME-проверка Let's Encrypt до редиректа на HTTPS, иначе обновление
+    # сертификата начнёт получать 301.
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    # http2 здесь в старом синтаксисе (listen ...
+    # http2) — он работает и на Ubuntu 22.04 (nginx 1.18), и на 24.04
+    # (nginx 1.24), тогда как отдельная директива `http2 on;` появилась
+    # только в nginx 1.25.1 и на 22.04 уронила бы `nginx -t`.
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name portfolio.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/portfolio.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/portfolio.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+
+    # Сайт — статика плюс один POST /chat. 1 МБ с запасом; больше не нужно,
+    # а большие тела на публичном сервере — это лишняя нагрузка.
+    client_max_body_size 1m;
+
+    # Сжатие статики: HTML/CSS/JS отдаются этим же процессом, и без gzip
+    # они летят в браузер «как есть» (~130 КБ вместо ~25 КБ).
+    gzip on;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_types text/html text/css application/javascript application/json image/svg+xml;
+
+    # Таймауты с запасом на ответ GigaChat: LLM иногда отвечает 10–20 секунд,
+    # и обрыв по умолчанию (60 с) тут не мешает, но для ясности зафиксирован.
+    proxy_connect_timeout 10s;
+    proxy_send_timeout    60s;
+    proxy_read_timeout    60s;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        # Именно $proxy_add_x_forwarded_for: он ДОПИСЫВАЕТ адрес клиента к
+        # уже существующему заголовку. Так backend видит настоящий IP
+        # посетителя и не может быть обманут подставленным заголовком.
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Ассеты неизменны между релизами — кешируем в браузере надолго.
+    # index.html и script.js/style.css сюда НЕ попадают намеренно: они меняются
+    # при каждом релизе и должны подхватываться сразу.
+    location ~* \.(png|svg|jpg|jpeg|webp|ico|woff2?)$ {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+    }
+}

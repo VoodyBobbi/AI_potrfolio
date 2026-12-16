@@ -1,0 +1,10 @@
+.env
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+data/chroma_db/
+data/sessions.db
+data/sessions.db-*
+.pytest_cache/
+.idea/
