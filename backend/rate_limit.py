@@ -103,11 +103,6 @@ class SlidingWindowLimiter:
             for key in oldest:
                 del self._hits[key]
 
-    def reset(self) -> None:
-        """Полный сброс — нужен тестам, чтобы они не влияли друг на друга."""
-        with self._lock:
-            self._hits.clear()
-
 
 def create_limiter() -> SlidingWindowLimiter:
     return SlidingWindowLimiter(

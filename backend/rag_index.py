@@ -11,7 +11,6 @@ from chromadb import Documents, EmbeddingFunction, Embeddings
 
 BASE_DIR = os.path.dirname(os.path.dirname(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
-DATA_PATH = os.path.join(DATA_DIR, "faqs.json")
 TECH_JSON_PATH = os.path.join(DATA_DIR, "tech_stack.json")
 CHROMA_DIR = os.path.join(DATA_DIR, "chroma_db")
 COLLECTION_NAME = "faqs"
@@ -135,12 +134,6 @@ def search_similar(collection, query_text: str, k: int = 3) -> List[Any]:
         ) from exc
     metadatas = results.get("metadatas") or [[]]
     return metadatas[0]
-
-
-def load_faq_data(path: str):
-    """Загружает FAQ данные из JSON файла."""
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
 
 
 def _flatten(value: Any) -> str:

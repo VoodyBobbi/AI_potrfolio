@@ -8,5 +8,7 @@ data/sessions.db
 data/sessions.db-*
 dialogs.db
 docker-logs.txt
+dialogue.json
+/portfolio-deploy.zip
 .pytest_cache/
 .idea/

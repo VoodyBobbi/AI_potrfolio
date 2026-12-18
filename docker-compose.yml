@@ -11,10 +11,7 @@ services:
       HISTORY_DIR: /app/state
       # Кому uvicorn доверяет X-Forwarded-For (ProxyHeadersMiddleware).
       # По умолчанию пусто — заголовок от клиента игнорируется, подделать IP
-      # посетителя нельзя. Если перед контейнером стоит прокси на хосте
-      # (Nginx на 127.0.0.1:8000), задайте в .env адрес шлюза docker-сети
-      # (например FORWARDED_ALLOW_IPS=172.17.0.1) — иначе все посетители
-      # придут с одного IP шлюза и разделят общий лимит запросов.
+      # посетителя нельзя.
       # В HTTPS-схеме с Caddy (deploy/compose.https.yml) адрес Caddy
       # прописан там явно.
       FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-}"

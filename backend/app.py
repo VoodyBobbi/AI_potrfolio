@@ -1,6 +1,7 @@
 import logging
 import os
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 from dotenv import load_dotenv
@@ -144,7 +145,7 @@ SYSTEM_PROMPT = os.getenv("SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT)
 # см. backend/history_store.py. Старые сессии сами вычищаются по TTL
 # (см. SESSION_TTL_DAYS там же) — это замена прежнему MAX_SESSIONS/LRU.
 # --------------------------------------------------------------------------
-MAX_HISTORY_MESSAGES = 12  # сколько последних сообщений (user+bot) держим на сессию
+MAX_HISTORY_MESSAGES = 12  # окно контекста для обоих режимов
 
 # Защита /chat от всплесков: один посетитель не должен занимать процессор
 # и квоту GigaChat бесконечным циклом запросов. Проверка вызывается прямо в
@@ -190,7 +191,9 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
 
 
 async def _answer_chat(req: ChatRequest, session_id: str) -> ChatResponse:
-    raw_history = load_history(session_id)
+    stored = load_history(session_id)
+    raw_history = stored[-MAX_HISTORY_MESSAGES:]
+    received = datetime.now(timezone.utc).isoformat()
     history = _history_to_messages(raw_history)
 
     try:
@@ -230,7 +233,9 @@ async def _answer_chat(req: ChatRequest, session_id: str) -> ChatResponse:
         max_tokens=500,  # FAQ-ответы короткие; без лимита модель может расписаться на выход
     )
 
+    reason = None
     if giga is None:
+        reason = "gigachat_unavailable"
         answer, similar_items = _fallback_answer_and_context(req, similar_items, raw_history)
     else:
         try:
@@ -250,12 +255,18 @@ async def _answer_chat(req: ChatRequest, session_id: str) -> ChatResponse:
             # сервис лёг. Посетителю сайта при этом всё равно приходит
             # спокойный, полезный ответ, а не техническая ошибка.
             logger.exception("GigaChat недоступен, отвечаю фолбэком по FAQ (session=%s)", session_id)
+            reason = "gigachat_error"
             answer, similar_items = _fallback_answer_and_context(req, similar_items, raw_history)
 
     history.append(Messages(role=MessagesRole.USER, content=req.message))
     history.append(Messages(role=MessagesRole.ASSISTANT, content=answer))
-    history = history[-MAX_HISTORY_MESSAGES:]
-    save_history(session_id, _messages_to_history(history))
+    user, reply = _messages_to_history(history[-2:])
+    user["timestamp"] = received
+    reply.update(timestamp=datetime.now(timezone.utc).isoformat(),
+                 source="fallback" if reason else "gigachat")
+    if reason:
+        reply["fallback_reason"] = reason
+    save_history(session_id, stored + [user, reply])
 
     return ChatResponse(answer=answer, context=similar_items, session_id=session_id)
 

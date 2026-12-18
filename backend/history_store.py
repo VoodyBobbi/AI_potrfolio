@@ -40,7 +40,8 @@ from typing import Dict, List
 DATA_DIR = os.getenv("HISTORY_DIR") or os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
 DB_PATH = os.path.join(DATA_DIR, "sessions.db")
 
-SESSION_TTL_DAYS = 30
+SESSION_TTL_DAYS = 7
+STORED_MESSAGES = 40
 CLEANUP_INTERVAL_SECONDS = 6 * 60 * 60  # раз в 6 часов, не на каждый запрос
 
 _connection: sqlite3.Connection | None = None
@@ -120,7 +121,8 @@ def load_history(session_id: str) -> List[Dict[str, str]]:
 
 
 def save_history(session_id: str, history: List[Dict[str, str]]) -> None:
-    """Полностью перезаписывает историю сессии (она и так обрезается по MAX_HISTORY_MESSAGES)."""
+    """Сохраняет последние сообщения независимо от окна генерации."""
+    history = history[-STORED_MESSAGES:]
     conn = _get_connection()
     with conn:
         conn.execute(

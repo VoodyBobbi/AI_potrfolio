@@ -279,7 +279,7 @@ def extract_concepts(tokens: Sequence[str], lexicon: Lexicon) -> Set[str]:
     for tok in tokens:
         # Служебные слова не должны через стемминг случайно попадать в
         # концепты (например, «почему» → «поч» не должно тянуть концепт цены).
-        if tok in STOPWORDS:
+        if tok in STOPWORDS or tok in GENERIC_ENTITY_WORDS:
             continue
         concepts.update(lexicon.token_concepts.get(tok, ()))
         concepts.update(lexicon.stem_concepts.get(stem(tok), ()))
@@ -501,6 +501,12 @@ def analyze_query(query: str, lexicon: Lexicon, corpus: Optional[Corpus]) -> Que
         for tok in raw:
             concepts.update(lexicon.question_intents.get(tok, ()))
     stems = [stem(t) for t in corrected]
+    if "библиотек" in stems and concepts:
+        concepts.add("stack")
+    # В вопросе о конкретном инструменте вводное «как работаете с ...»
+    # не требует документа об этапах проекта или примерах работ.
+    if "process" in concepts and extract_concepts(corrected, lexicon) - {"process", "examples"}:
+        concepts -= {"process", "examples"} - extract_concepts(corrected, lexicon)
     raw_bigrams = set(zip(raw, raw[1:]))
     return QueryFeatures(
         raw_tokens=raw,
@@ -940,6 +946,16 @@ def fallback_result(
     if not candidates:
         return telegram_answer(ivan_telegram), items
 
+    if required_concepts and not context_boosted:
+        # Прямой вопрос FAQ о предмете важнее упоминания в смежной теме.
+        candidates.sort(
+            key=lambda sd: (
+                sd.score >= MIN_SCORE,
+                sd.doc.q_concepts == required_concepts,
+                required_concepts <= sd.doc.q_concepts,
+            ),
+            reverse=True,
+        )
     best = candidates[0]
     if best.score < MIN_SCORE:
         return telegram_answer(ivan_telegram), items
@@ -961,6 +977,8 @@ def fallback_result(
             and second.doc.question.strip() != best.doc.question.strip()
             and best.doc.source == second.doc.source
             and best.matched_features == second.matched_features
+            and (required_concepts <= best.doc.q_concepts)
+            == (required_concepts <= second.doc.q_concepts)
         ):
             extra_best = best.doc.q_concepts - features.concepts
             extra_second = second.doc.q_concepts - features.concepts

@@ -9,8 +9,8 @@
 - `data/qa_database.txt`, `data/tech_stack.json` — база знаний, редактируете сами.
 - `data/synonyms.json` — редактируемый словарь синонимов и разговорных формулировок для резервного (без GigaChat) режима ответов. Позволяет добавлять новые разговорные варианты вопросов без правки базы знаний и кода.
 - `data/chroma_db/`, `data/sessions.db` — создаются автоматически при локальном запуске. В Git не нужны. В Docker индекс и история лежат в именованных томах `chroma` и `history` (см. раздел про Docker).
-- `deploy/` — конфигурация HTTPS: `Caddyfile` + `compose.https.yml` (Caddy, автоматический сертификат), а также пример `nginx.conf.example` для схемы с хостовым Nginx.
-- `tests/` — автотесты (pytest).
+- `deploy/` — конфигурация HTTPS с Caddy и автоматическим выпуском сертификата.
+- `tests/` — автотесты (pytest) в исходном репозитории.
 
 ## Запуск локально (Windows, Python 3.11)
 
@@ -143,11 +143,17 @@ curl -fsSL https://get.docker.com | sh
 systemctl enable --now docker
 ```
 
-**3. Скопировать проект на сервер.** Например, из Git или архивом:
+**3. Скопировать проект на сервер.** Передайте `portfolio-deploy.zip` с компьютера по SSH либо используйте Git. Для архива выполните на компьютере
+
+```powershell
+scp .\portfolio-deploy.zip root@ВАШ_IP:/tmp/portfolio-deploy.zip
+```
+
+На сервере распакуйте архив в каталог приложения. Для команды потребуется пакет `unzip`.
 
 ```bash
 mkdir -p /srv/portfolio && cd /srv/portfolio
-# git clone ВАШ_РЕПОЗИТОРИЙ .   либо   scp -r Portfolio/* root@ВАШ_IP:/srv/portfolio/
+unzip /tmp/portfolio-deploy.zip
 ```
 
 **4. Создать `.env`** на сервере (ключ GigaChat и домен):
@@ -157,7 +163,7 @@ cp env.example .env
 nano .env
 ```
 
-Минимально нужно заполнить `GIGACHAT_CREDENTIALS`; `ALLOWED_ORIGINS` при схеме с одним доменом можно не трогать.
+Для генеративных ответов заполните `GIGACHAT_CREDENTIALS`. Без ключа работает резервный режим. При размещении на одном домене можно оставить `ALLOWED_ORIGINS` без изменений.
 
 **5. Запустить контейнеры с HTTPS (Caddy):**
 
@@ -165,7 +171,7 @@ nano .env
 
 ```bash
 docker compose -f docker-compose.yml -f deploy/compose.https.yml up -d --build
-docker compose ps
+docker compose -f docker-compose.yml -f deploy/compose.https.yml ps
 docker compose -f docker-compose.yml -f deploy/compose.https.yml exec -T app curl -s http://127.0.0.1:8000/health
 ```
 
@@ -185,20 +191,23 @@ docker compose -f docker-compose.yml -f deploy/compose.https.yml up -d --build
 
 Индекс пересобирается автоматически, если изменился `data/qa_database.txt` или версия алгоритма эмбеддингов. Если база знаний не менялась, пересборки не будет.
 
-## Альтернатива: хостовый Nginx вместо Caddy
+## Выгрузка переписок
 
-Можно использовать `deploy/nginx.conf.example` (порт 80→301, 443, ACME, gzip, таймауты под GigaChat). Тогда приложение публикуется на `127.0.0.1:8000` базовым `docker compose up -d`, а Nginx стоит на хосте и терминирует HTTPS.
+SQLite хранит до 40 сообщений на сессию. Через 7 дней после последнего сообщения сессия исключается из контекста и выгрузки. Физическая очистка запускается при записи с интервалом 6 часов. Помощник использует последние 12 сообщений.
 
-ВАЖНО: чтобы лимит запросов считался по реальному IP посетителя, а не по IP шлюза Docker (тогда все посетители делили бы один лимит), укажите в `.env` адрес шлюза сети compose-проекта:
+Запускайте из корня проекта в PowerShell на компьютере. Выберите одну команду в зависимости от места хранения истории.
 
-```bash
-docker network inspect <имя_проекта>_default --format '{{(index .IPAM.Config 0).Gateway}}'   # обычно 172.17.0.1 или 172.18.0.1
-# в .env:  FORWARDED_ALLOW_IPS=172.17.0.1
-docker compose up -d
+```powershell
+# Локальный Python
+.\export_dialogues.ps1
+# Локальный Docker Compose
+.\export_dialogues.ps1 -Docker
+# Docker Compose на сервере
+.\export_dialogues.ps1 -Server user@server -RemoteDir /srv/portfolio
 ```
 
-Uvicorn примет `X-Forwarded-For` только от этого адреса; подделанный клиентом заголовок игнорируется. При Caddy-схеме это прописано в `deploy/compose.https.yml` (`FORWARDED_ALLOW_IPS: "172.30.174.2"`).
+Для SSH нужен доступ к Docker Compose на сервере. Скрипт перезаписывает `dialogue.json` в папке «Загрузки» компьютера. Он заменяет идентификаторы сессий порядковыми номерами и скрывает типичные контактные данные. Свободный текст может содержать персональные сведения. Перед передачей файла проверьте его содержимое.
 
 ## Если хостинг даёт готовый домен и HTTPS (PaaS)
 
-Docker-образ из `Dockerfile` подходит и для PaaS: достаточно указать порт `8000` и подключить постоянный диск к `/app/data/chroma_db` и `/app/state` (или один диск с подпапками). Тогда Caddy/Nginx не нужны — HTTPS и домен даёт платформа. Но проверьте: **есть ли постоянный диск на выбранном тарифе** (без него история и индекс теряются при каждом рестарте), **не усыпляется ли сервис** после простоя и **доверяет ли платформа заголовку `X-Forwarded-For`** (иначе лимит запросов будет общим на всех — задайте `FORWARDED_ALLOW_IPS` под адрес прокси платформы).
+Docker-образ из `Dockerfile` подходит и для PaaS: достаточно указать порт `8000` и подключить постоянный диск к `/app/data/chroma_db` и `/app/state` (или один диск с подпапками). Тогда Caddy не нужен — HTTPS и домен даёт платформа. Но проверьте: **есть ли постоянный диск на выбранном тарифе** (без него история и индекс теряются при каждом рестарте), **не усыпляется ли сервис** после простоя и **доверяет ли платформа заголовку `X-Forwarded-For`** (иначе лимит запросов будет общим на всех — задайте `FORWARDED_ALLOW_IPS` под адрес прокси платформы).

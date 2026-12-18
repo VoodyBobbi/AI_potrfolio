@@ -126,17 +126,51 @@ def test_write_failure_rolls_back_and_next_chat_succeeds(api):
         assert len(store.load_history("write-test")) == 2
 
 
-def test_history_window_and_reopen(api):
+def test_history_window_and_reopen(api, monkeypatch):
+    sizes = []
+    fallback = api._fallback_answer_and_context
+
+    def observe(req, items, history):
+        sizes.append(len(history))
+        return fallback(req, items, history)
+
+    monkeypatch.setattr(api, "_fallback_answer_and_context", observe)
+    store.save_history("window", [{"role": "user", "content": "old"},
+                                  {"role": "assistant", "content": "old"}])
     with TestClient(api.app) as client:
-        for i in range(8):
+        for i in range(2, 22):
             assert client.post("/chat", json={"session_id": "window", "message": f"Python {i}"}).is_success
     store._connection.close()
     store._connection = None
     history = store.load_history("window")
-    assert len(history) == 12
-    assert [item["content"] for item in history[::2]] == [f"Python {i}" for i in range(2, 8)]
+    assert len(history) == 40
+    assert max(sizes) == sizes[-1] == 12
+    assert all(item["timestamp"] for item in history)
+    assert history[-1]["source"] == "fallback"
+    assert history[-1]["fallback_reason"] == "gigachat_unavailable"
+    assert [item["content"] for item in history[::2]] == [f"Python {i}" for i in range(2, 22)]
     assert store._connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
     assert store._connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+
+def test_export_active_sessions(api):
+    from backend.export_dialogues import export
+
+    for key in ("expired", "private-key", "second"):
+        store.save_history(key, [
+            {"role": "user", "content": "me@example.org +7 (999) 123-45-67 @visitor"},
+            {"role": "assistant", "content": "Ответ", "source": "fallback",
+             "fallback_reason": "gigachat_error", "timestamp": "2026-01-01T10:00:00Z"},
+        ])
+    with store._connection as db:
+        db.execute("UPDATE sessions SET updated_at=0 WHERE session_id='expired'")
+    result = export(store.DB_PATH)
+    assert len(result["sessions"]) == 2
+    assert "private-key" not in str(result)
+    for session in result["sessions"]:
+        user, reply = session["messages"]
+        assert user["content"] == "[скрыто] [скрыто] [скрыто]"
+        assert reply["fallback_reason"] == "gigachat_error"
 
 
 def test_expiry_before_physical_cleanup(api, monkeypatch):
@@ -144,7 +178,7 @@ def test_expiry_before_physical_cleanup(api, monkeypatch):
     monkeypatch.setattr(store, "time", SimpleNamespace(time=lambda: now))
     pair = [{"role": "user", "content": "Python"}]
     store.save_history("old", pair)
-    now += 30 * 86400
+    now += 7 * 86400
     store.save_history("current", pair)
     assert store.load_history("old") == pair
     now += 1
