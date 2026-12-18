@@ -12,12 +12,13 @@ from gigachat.models import Chat, Messages, MessagesRole
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from .history_store import load_history, save_history
-from .rag_index import CHROMA_DIR, COLLECTION_NAME, TOKEN_RE, create_embedding_function, load_index, search_similar
+load_dotenv()  # HISTORY_DIR нужен при инициализации history_store.
+
+from .history_store import load_history, save_history, session_lock
+from .rag_index import CHROMA_DIR, COLLECTION_NAME, create_embedding_function, load_index, search_similar
 from .rate_limit import create_limiter
+from .fallback import corpus_for_collection, fallback_result
 
-
-load_dotenv()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("faq_assistant")
@@ -153,22 +154,7 @@ _rate_limiter = create_limiter()
 
 
 def _client_key(request: Request) -> str:
-    """
-    Ключ для лимита. За обратным прокси (Nginx, Caddy, PaaS) реальный адрес
-    посетителя приходит в X-Forwarded-For; берём самый левый (исходный) адрес.
-    Если заголовка нет — обычный request.client.host.
-
-    Ограничение этого подхода: X-Forwarded-For подделывается клиентом, если
-    сервер стоит напрямую в интернете без прокси. Поэтому безопасность здесь
-    держится на схеме деплоя из README: приложение слушает только 127.0.0.1,
-    а снаружи доступ идёт через Nginx/Caddy/PaaS-роутер, который сам
-    проставляет заголовок. См. deploy/nginx.conf.example.
-    """
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        first = forwarded.split(",")[0].strip()
-        if first:
-            return first
+    # Uvicorn нормализует адрес только для явно доверенного входного прокси.
     return request.client.host if request.client else "unknown"
 
 
@@ -199,7 +185,13 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
         )
 
     session_id = req.session_id or str(uuid.uuid4())
-    history = _history_to_messages(load_history(session_id))
+    async with session_lock(session_id):
+        return await _answer_chat(req, session_id)
+
+
+async def _answer_chat(req: ChatRequest, session_id: str) -> ChatResponse:
+    raw_history = load_history(session_id)
+    history = _history_to_messages(raw_history)
 
     try:
         similar_items = search_similar(collection, req.message, k=req.top_k)
@@ -239,7 +231,7 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
     )
 
     if giga is None:
-        answer = build_fallback_answer(req.message, similar_items)
+        answer, similar_items = _fallback_answer_and_context(req, similar_items, raw_history)
     else:
         try:
             # ВАЖНО (защита от перегрузки): gigachat — синхронная библиотека,
@@ -258,7 +250,7 @@ async def chat(req: ChatRequest, request: Request) -> ChatResponse:
             # сервис лёг. Посетителю сайта при этом всё равно приходит
             # спокойный, полезный ответ, а не техническая ошибка.
             logger.exception("GigaChat недоступен, отвечаю фолбэком по FAQ (session=%s)", session_id)
-            answer = build_fallback_answer(req.message, similar_items)
+            answer, similar_items = _fallback_answer_and_context(req, similar_items, raw_history)
 
     history.append(Messages(role=MessagesRole.USER, content=req.message))
     history.append(Messages(role=MessagesRole.ASSISTANT, content=answer))
@@ -311,34 +303,58 @@ app.mount("/images", StaticFiles(directory=os.path.join(PROJECT_ROOT, "images"))
 app.mount("/", StaticFiles(directory=os.path.join(PROJECT_ROOT, "frontend"), html=True), name="frontend")
 
 
-def build_fallback_answer(query: str, similar_items: List[Dict[str, Any]]) -> str:
+def _fallback_answer_and_context(
+    req: ChatRequest,
+    similar_items: List[Dict[str, Any]],
+    raw_history: List[Dict[str, str]],
+) -> tuple[str, List[Dict[str, Any]]]:
+    """Резервный ответ по базе знаний с учётом истории сессии.
+
+    Корпус — вся база знаний из ChromaDB (а не только top_k кандидатов):
+    локальный поиск по векторам иногда не выносит нужный документ в top_k
+    на разговорной формулировке, а скоринг по словарю синонимов и опечаткам
+    находит его по всему корпусу. Если коллекция недоступна, работаем только
+    с переданными кандидатами — без падений.
+    """
+    try:
+        corpus = corpus_for_collection(collection)
+        answer, context = fallback_result(
+            req.message,
+            similar_items,
+            history=raw_history,
+            corpus=corpus,
+            ivan_telegram=IVAN_TELEGRAM,
+            top_k=req.top_k,
+        )
+        return answer, context
+    except Exception:
+        # Резервный режим не должен ронять /chat: при любой неожиданной
+        # ошибке отдаём простой ответ по уже найденным кандидатам или
+        # переводим к Ивану в Telegram.
+        logger.exception("Резервный режим дал сбой для запроса %r", req.message)
+        return build_fallback_answer(req.message, similar_items), similar_items
+
+
+def build_fallback_answer(
+    query: str,
+    similar_items: List[Dict[str, Any]],
+    history: List[Dict[str, str]] | None = None,
+) -> str:
     """
     Срабатывает, если GigaChat недоступен/не настроен. Не должен звучать как
-    «я не знаю»: либо отдаёт наиболее похожий на вопрос готовый ответ из FAQ,
-    либо аккуратно ведёт в Telegram к Ивану.
+    «я не знаю»: либо отдаёт наиболее релевантный вопросу готовый ответ из
+    FAQ (с учётом словоформ, опечаток, синонимов и истории диалога), либо
+    аккуратно ведёт в Telegram к Ивану, либо задаёт короткий уточняющий
+    вопрос при неоднозначности.
 
-    Без LLM некому оценить смысл, поэтому среди top_k кандидатов от ChromaDB
-    здесь дополнительно выбирается тот, чей вопрос сильнее всего пересекается
-    по словам с вопросом пользователя (пересечение множеств токенов). Это не
-    снимает ограничения локального поиска (см. LocalEmbeddingFunction в
-    rag_index.py), но подстраховывает от случаев, когда top-1 от ChromaDB
-    лексически «зацепился» не за ту тему — на практике это встречается
-    (например, на вопрос о цене может выйти на первое место приветствие,
-    если в нём случайно больше общих слов с вопросом).
+    Сигнатура (query, similar_items) сохранена для совместимости с тестами;
+    history — опциональный список прошлых сообщений сессии.
     """
-    if not similar_items:
-        return (
-            "Хороший вопрос — по нему лучше уточнить детали напрямую. Расскажите, что вас "
-            f"интересует, Ивану в Telegram: {IVAN_TELEGRAM} — он оперативно ответит."
-        )
-
-    query_tokens = set(TOKEN_RE.findall(query.lower()))
-    if not query_tokens:
-        return similar_items[0]["answer"]
-
-    def overlap(item: Dict[str, Any]) -> int:
-        item_tokens = set(TOKEN_RE.findall(item.get("question", "").lower()))
-        return len(query_tokens & item_tokens)
-
-    best = max(similar_items, key=overlap)
-    return best["answer"]
+    answer, _ = fallback_result(
+        query,
+        similar_items,
+        history=history,
+        corpus=None,
+        ivan_telegram=IVAN_TELEGRAM,
+    )
+    return answer

@@ -7,8 +7,9 @@
 - `frontend/` — сайт (HTML/CSS/JS).
 - `backend/` — API на FastAPI.
 - `data/qa_database.txt`, `data/tech_stack.json` — база знаний, редактируете сами.
-- `data/chroma_db/`, `data/sessions.db` — создаются автоматически при запуске. В Git не нужны.
-- `deploy/` — пример конфигурации Nginx для выкладки на сервер.
+- `data/synonyms.json` — редактируемый словарь синонимов и разговорных формулировок для резервного (без GigaChat) режима ответов. Позволяет добавлять новые разговорные варианты вопросов без правки базы знаний и кода.
+- `data/chroma_db/`, `data/sessions.db` — создаются автоматически при локальном запуске. В Git не нужны. В Docker индекс и история лежат в именованных томах `chroma` и `history` (см. раздел про Docker).
+- `deploy/` — конфигурация HTTPS: `Caddyfile` + `compose.https.yml` (Caddy, автоматический сертификат), а также пример `nginx.conf.example` для схемы с хостовым Nginx.
 - `tests/` — автотесты (pytest).
 
 ## Запуск локально (Windows, Python 3.11)
@@ -54,7 +55,44 @@ pip install -r requirements-dev.txt
 python -m pytest tests -v
 ```
 
-Тесты не ходят в сеть и не требуют ключа GigaChat: генеративный контур в них не вызывается, проверяются база знаний, поиск, фолбэк-ответы, лимит запросов, `/chat`, `/health` и отдача статики.
+Тесты не ходят в сеть и не требуют ключа GigaChat: генеративный контур в них подменяется тестовым провайдером, проверяются база знаний, поиск, фолбэк-ответы, лимит запросов, изоляция и параллельные сообщения сессий, определение IP за прокси, `/chat`, `/health` и отдача статики.
+
+## Запуск в Docker (локально)
+
+Требуется Docker с плагином Compose. Файл `.env` необязателен — без ключа GigaChat бот отвечает по базе знаний.
+
+```bash
+docker compose up -d --build
+docker compose ps
+curl http://127.0.0.1:8000/health
+# {"status":"ok","indexed_documents":81,"llm_configured":false,"model":null}
+```
+
+- Сайт: http://127.0.0.1:8000 (порт опубликован только на `127.0.0.1`).
+- При первом старте индекс ChromaDB собирается автоматически из `data/qa_database.txt` и `data/tech_stack.json`.
+- Данные, изменяющиеся во время работы, лежат в именованных томах:
+  - `chroma` → `/app/data/chroma_db` (индекс ChromaDB);
+  - `history` → `/app/state` (SQLite `sessions.db`, переменная `HISTORY_DIR=/app/state`).
+  Пересоздание контейнера (`docker compose down` без `-v`, `up -d --build`) и обновление образа данные не удаляет. Удаляет их только `docker compose down -v`.
+- В контейнере процесс идёт от непривилегированного пользователя `appuser` (uid 10001), каталоги `/app/data/chroma_db` и `/app/state` принадлежат ему. Примонтируйте свои каталоги только с такими же правами.
+- Код и база знаний (`data/*.txt`, `data/tech_stack.json`) вшиты в образ; ключи и секреты — только через `.env`/переменные окружения, не в образе.
+- Остановить: `docker compose down` (данные в томах сохранятся).
+
+### Резервное копирование и восстановление
+
+```bash
+# Бэкап обоих томов в архив
+docker run --rm -v portfolio_chroma:/chroma:ro -v portfolio_history:/history:ro \
+  -v "$PWD:/backup" alpine tar czf /backup/portfolio-backup-$(date +%F).tar.gz -C / chroma history
+
+# Восстановление (контейнер остановлен, тома существуют)
+docker compose stop app
+docker run --rm -v portfolio_chroma:/chroma -v portfolio_history:/history \
+  -v "$PWD:/backup" alpine sh -c "rm -rf /chroma/* /history/* && tar xzf /backup/portfolio-backup-ДАТА.tar.gz -C / && chown -R 10001:10001 /chroma /history"
+docker compose start app
+```
+
+Имена томов — `<имя_проекта>_chroma` и `<имя_проекта>_history`; имя проекта по умолчанию — имя папки в нижнем регистре (для папки `AI_potrfolio` это `ai_potrfolio_chroma` и `ai_potrfolio_history`; точные имена покажет `docker volume ls`). Подставьте их в команды выше. После восстановления проверьте `/health`.
 
 ---
 
@@ -62,7 +100,7 @@ python -m pytest tests -v
 
 ## Что выбрать и почему
 
-Приложение — **один процесс uvicorn**: он отдаёт и сайт, и API, и картинки. Значит, самый простой и дешёвый вариант — **один маленький VPS с Docker**, один домен, HTTPS через Nginx + Let's Encrypt.
+Приложение — **один процесс uvicorn**: он отдаёт и сайт, и API, и картинки. Значит, самый простой и дешёвый вариант — **один маленький VPS с Docker**, один домен, HTTPS автоматически через **Caddy + Let's Encrypt** (готово в `deploy/compose.https.yml` и `deploy/Caddyfile`).
 
 Почему не «frontend на Netlify + backend отдельно»:
 
@@ -98,7 +136,7 @@ docker stats --no-stream
 ssh root@ВАШ_IP
 ```
 
-**2. Установить Docker** (по официальной инструкции):
+**2. Установить Docker** (по официальной инструкции; скрипт ставит актуальный Docker Compose, нужен Compose 2.24+ — для `!reset` и `env_file.required` в `deploy/compose.https.yml`):
 
 ```bash
 curl -fsSL https://get.docker.com | sh
@@ -121,49 +159,46 @@ nano .env
 
 Минимально нужно заполнить `GIGACHAT_CREDENTIALS`; `ALLOWED_ORIGINS` при схеме с одним доменом можно не трогать.
 
-**5. Запустить контейнер:**
+**5. Запустить контейнеры с HTTPS (Caddy):**
+
+Укажите домен в `.env` (`PORTFOLIO_DOMAIN=ваш.домен`) и добавьте запись DNS A на IP сервера. DNS должен уже резолвиться, а порты 80 и 443 — быть открыты (Caddy выпустит сертификат Let's Encrypt сам).
 
 ```bash
-docker compose up -d --build
+docker compose -f docker-compose.yml -f deploy/compose.https.yml up -d --build
 docker compose ps
-curl -s http://127.0.0.1:8000/health
+docker compose -f docker-compose.yml -f deploy/compose.https.yml exec -T app curl -s http://127.0.0.1:8000/health
 ```
 
-`/health` должен вернуть `{"status":"ok","indexed_documents":<число больше 0>,...}`.
+`/health` должен вернуть `{"status":"ok","indexed_documents":81,...}`. В HTTPS-схеме порт 8000 наружу не публикуется (только внутренняя сеть и `reverse_proxy app:8000` из Caddy).
 
-**6. Настроить Nginx и HTTPS:**
+**6. Проверить:** открыть `https://ВАШ_ДОМЕН` — должна открыться визитка, виджет чата должен отвечать. Сертификат Caddy хранит в томе `certificates` и продлевает автоматически.
 
-```bash
-apt install -y nginx certbot python3-certbot-nginx
-cp deploy/nginx.conf.example /etc/nginx/sites-available/portfolio
-# заменить portfolio.example.com на свой домен:
-sed -i 's/portfolio\.example\.com/ВАШ_ДОМЕН/g' /etc/nginx/sites-available/portfolio
-ln -s /etc/nginx/sites-available/portfolio /etc/nginx/sites-enabled/portfolio
-rm -f /etc/nginx/sites-enabled/default
-nginx -t && systemctl reload nginx
-certbot --nginx -d ВАШ_ДОМЕН
-```
-
-**7. Проверить:** открыть `https://ВАШ_ДОМЕН` — должна открыться визитка, виджет чата должен отвечать.
-
-**8. (Рекомендуется) автообновление сертификата** — certbot ставит таймер сам, проверить: `systemctl list-timers | grep certbot`.
-
-**9. (Рекомендуется) автозапуск и бэкап.** Контейнер уже с `restart: unless-stopped`, Docker поднимается при загрузке. База знаний, индекс и история диалогов лежат в `./data` — достаточно периодически копировать эту папку:
-
-```bash
-tar czf /root/portfolio-data-$(date +%F).tar.gz -C /srv/portfolio data
-```
+**7. (Рекомендуется) автозапуск и бэкап.** Контейнеры уже с `restart: unless-stopped`, Docker поднимается при загрузке. Данные лежат в именованных томах `chroma` и `history` — бэкап и восстановление описаны выше в разделе «Запуск в Docker».
 
 ## Обновление сайта после правок
 
 ```bash
 cd /srv/portfolio
 git pull        # или заменить файлы вручную
-docker compose up -d --build
+docker compose -f docker-compose.yml -f deploy/compose.https.yml up -d --build
 ```
 
 Индекс пересобирается автоматически, если изменился `data/qa_database.txt` или версия алгоритма эмбеддингов. Если база знаний не менялась, пересборки не будет.
 
+## Альтернатива: хостовый Nginx вместо Caddy
+
+Можно использовать `deploy/nginx.conf.example` (порт 80→301, 443, ACME, gzip, таймауты под GigaChat). Тогда приложение публикуется на `127.0.0.1:8000` базовым `docker compose up -d`, а Nginx стоит на хосте и терминирует HTTPS.
+
+ВАЖНО: чтобы лимит запросов считался по реальному IP посетителя, а не по IP шлюза Docker (тогда все посетители делили бы один лимит), укажите в `.env` адрес шлюза сети compose-проекта:
+
+```bash
+docker network inspect <имя_проекта>_default --format '{{(index .IPAM.Config 0).Gateway}}'   # обычно 172.17.0.1 или 172.18.0.1
+# в .env:  FORWARDED_ALLOW_IPS=172.17.0.1
+docker compose up -d
+```
+
+Uvicorn примет `X-Forwarded-For` только от этого адреса; подделанный клиентом заголовок игнорируется. При Caddy-схеме это прописано в `deploy/compose.https.yml` (`FORWARDED_ALLOW_IPS: "172.30.174.2"`).
+
 ## Если хостинг даёт готовый домен и HTTPS (PaaS)
 
-Docker-образ из `Dockerfile` подходит и для PaaS: достаточно указать порт `8000` и подключить постоянный диск к `/app/data`. Тогда Nginx и certbot не нужны — HTTPS и домен даёт платформа. Но проверьте две вещи: **есть ли постоянный диск на выбранном тарифе** (без него история и индекс теряются при каждом рестарте) и **не усыпляется ли сервис** после простоя (тогда первый запрос после паузы будет долгим).
+Docker-образ из `Dockerfile` подходит и для PaaS: достаточно указать порт `8000` и подключить постоянный диск к `/app/data/chroma_db` и `/app/state` (или один диск с подпапками). Тогда Caddy/Nginx не нужны — HTTPS и домен даёт платформа. Но проверьте: **есть ли постоянный диск на выбранном тарифе** (без него история и индекс теряются при каждом рестарте), **не усыпляется ли сервис** после простоя и **доверяет ли платформа заголовку `X-Forwarded-For`** (иначе лимит запросов будет общим на всех — задайте `FORWARDED_ALLOW_IPS` под адрес прокси платформы).

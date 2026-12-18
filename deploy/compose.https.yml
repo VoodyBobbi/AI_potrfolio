@@ -1,0 +1,40 @@
+services:
+  app:
+    # В базовом compose порт 127.0.0.1:8000 опубликован для локального запуска.
+    # В HTTPS-схеме наружу смотрит только Caddy, поэтому публикацию убираем.
+    # !reset доступен в Docker Compose 2.24+.
+    ports: !reset []
+    networks:
+      default:
+        # Явный адрес, чтобы он не совпал случайно с адресом Caddy.
+        ipv4_address: 172.30.174.3
+    environment:
+      # Адрес Caddy в выделенной сети ниже. Uvicorn (ProxyHeadersMiddleware)
+      # доверяет X-Forwarded-For только от этого адреса: прямой доступ к
+      # приложению извне закрыт (порты сброшены), а подделанный клиентом
+      # заголовок от любого другого источника игнорируется.
+      FORWARDED_ALLOW_IPS: "172.30.174.2"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      PORTFOLIO_DOMAIN: ${PORTFOLIO_DOMAIN:?Set PORTFOLIO_DOMAIN to your DNS name}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+    networks:
+      default:
+        ipv4_address: 172.30.174.2
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.174.0/28
+
+volumes:
+  certificates:

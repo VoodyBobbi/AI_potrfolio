@@ -1,46 +1,36 @@
-# docker-compose для локального запуска и для деплоя на один сервер.
-#
-#   docker compose up -d --build
-#   открой http://127.0.0.1:8000
-#
-# Переменные окружения читаются из .env в этой же папке (см. env.example) —
-# секреты в compose-файл не вписываем, он может попасть в репозиторий.
-
 services:
   app:
     build: .
     image: portfolio-faq:latest
     restart: unless-stopped
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
-      # Внутри контейнера порт фиксирован; наружу его публикует порт-маппинг.
       PORT: "8000"
+      HISTORY_DIR: /app/state
+      # Кому uvicorn доверяет X-Forwarded-For (ProxyHeadersMiddleware).
+      # По умолчанию пусто — заголовок от клиента игнорируется, подделать IP
+      # посетителя нельзя. Если перед контейнером стоит прокси на хосте
+      # (Nginx на 127.0.0.1:8000), задайте в .env адрес шлюза docker-сети
+      # (например FORWARDED_ALLOW_IPS=172.17.0.1) — иначе все посетители
+      # придут с одного IP шлюза и разделят общий лимит запросов.
+      # В HTTPS-схеме с Caddy (deploy/compose.https.yml) адрес Caddy
+      # прописан там явно.
+      FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-}"
     ports:
-      # Слушаем только на loopback: снаружи доступ идёт через Nginx/Caddy/
-      # панель хостинга, который сам терминирует HTTPS. Открытый наружу
-      # 8000 без прокси — это и HTTP без шифрования, и подделываемый
-      # X-Forwarded-For, на котором держится ограничение частоты запросов.
       - "127.0.0.1:8000:8000"
     volumes:
-      # Индекс ChromaDB, SQLite с историей диалогов и сама база знаний живут
-      # на хосте. Без этого тома каждый перезапуск контейнера начинался бы с
-      # пересборки индекса и терял историю переписки.
-      #
-      # ВАЖНО: ./data должен содержать qa_database.txt и tech_stack.json
-      # (они лежат в репозитории). Том перекрывает data/ из образа, поэтому
-      # если каталог на хосте пустой, база знаний тоже окажется пустой.
-      - ./data:/app/data
+      - chroma:/app/data/chroma_db
+      - history:/app/state
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 40s
-    # Ограничения рассчитаны по фактическим замерам (см. README, раздел
-    # «Потребление ресурсов»). Если меняете — поднимайте лимит памяти,
-    # а не режьте индекс.
     deploy:
+      replicas: 1
       resources:
         limits:
           memory: 1G
@@ -51,3 +41,7 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  chroma:
+  history:

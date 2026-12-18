@@ -30,7 +30,8 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --upgrade pip \
-    && /opt/venv/bin/pip install -r requirements.txt
+    && /opt/venv/bin/pip install -r requirements.txt \
+    && /opt/venv/bin/pip check
 
 
 FROM python:3.11-slim AS runtime
@@ -43,7 +44,10 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUTF8=1 \
     PATH="/opt/venv/bin:$PATH" \
-    PORT=8000
+    PORT=8000 \
+    HISTORY_DIR=/app/state \
+    FORWARDED_ALLOW_IPS="" \
+    ANONYMIZED_TELEMETRY=False
 
 # libgomp1 нужен onnxruntime (транзитивная зависимость chromadb) — без него
 # импорт падает с "libgomp.so.1: cannot open shared object file".
@@ -59,16 +63,13 @@ RUN useradd --create-home --uid 10001 appuser
 COPY --from=builder /opt/venv /opt/venv
 
 WORKDIR /app
-COPY --chown=appuser:appuser backend ./backend
-COPY --chown=appuser:appuser frontend ./frontend
-COPY --chown=appuser:appuser data ./data
-COPY --chown=appuser:appuser images ./images
+COPY backend ./backend
+COPY frontend ./frontend
+COPY data/*.txt data/tech_stack.json ./data/
+COPY data/synonyms.json ./data/synonyms.json
+COPY images ./images
 
-# Каталог для изменяемых данных (индекс ChromaDB, SQLite с историей диалогов).
-# Именно его монтируют томом, чтобы после перезапуска контейнера база знаний,
-# индекс и история диалогов не пропадали.
-RUN mkdir -p /app/data \
-    && chown -R appuser:appuser /app/data
+RUN install -d -o appuser -g appuser /app/data/chroma_db /app/state
 
 USER appuser
 
@@ -79,7 +80,5 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
     CMD curl -fsS "http://127.0.0.1:${PORT}/health" || exit 1
 
-# Один процесс uvicorn на контейнер — стандартная схема: масштабирование
-# делается количеством контейнеров, а не --workers внутри одного (у --workers
-# каждый воркер держит свою копию индекса и своё SQLite-соединение).
-CMD ["sh", "-c", "exec uvicorn backend.app:app --host 0.0.0.0 --port ${PORT}"]
+# Блокировки диалогов и счётчики запросов действуют в одном процессе.
+CMD ["sh", "-c", "exec uvicorn backend.app:app --workers 1 --host 0.0.0.0 --port \"$PORT\""]

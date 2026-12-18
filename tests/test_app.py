@@ -16,6 +16,7 @@ pytest — автотесты для того, что реально можно 
     проходят и на машине без ключа.
 """
 
+import hashlib
 import sqlite3
 import sys
 from pathlib import Path
@@ -112,7 +113,7 @@ def test_embedding_вектор_нормирован_и_стабилен():
     vector_a = fn(["стоимость разработки бота"])[0]
     vector_b = fn(["стоимость разработки бота"])[0]
 
-    assert vector_a == vector_b, "эмбеддинг должен быть детерминированным"
+    assert list(vector_a) == list(vector_b), "эмбеддинг должен быть детерминированным"
     assert len(vector_a) == LOCAL_EMBEDDING_DIMENSIONS
 
     norm = sum(v * v for v in vector_a) ** 0.5
@@ -348,6 +349,11 @@ def test_генеративный_контур_работает_на_тесто�
 
     assert len(fake.payloads) == 1
     payload = fake.payloads[0]
+    assert payload.temperature == 0.2 and payload.max_tokens == 500
+    assert hashlib.sha256(payload.messages[0].content.encode()).hexdigest() == (
+        "6f9901dc525be6ee3102a77d30ce2aace42b0efcb1ed113dec00302789ed26ce"
+    )
+    assert len(response.json()["context"]) == 3
     roles = [m.role for m in payload.messages]
     assert roles[0] == "system"
     assert "Иван" in payload.messages[0].content
@@ -374,7 +380,53 @@ def test_генеративный_контур_падает_в_фолбэк_пр
 
     response = client.post("/chat", json={"message": "Привет, кто ты?"})
     assert response.status_code == 200
-    assert response.json()["answer"].strip()
+    payload = response.json()
+    assert payload["answer"] in {item["answer"] for item in payload["context"]}
+
+
+def test_chat_таймаут_провайдера_даёт_фолбэк(client, monkeypatch):
+    import backend.app as app_module
+
+    class _SlowGiga:
+        def chat(self, payload):
+            raise TimeoutError("провайдер не ответил вовремя")
+
+    monkeypatch.setattr(app_module, "giga", _SlowGiga())
+
+    response = client.post("/chat", json={"message": "Какой стек технологий используется?"})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["answer"] in {item["answer"] for item in payload["context"]}
+
+
+def test_chat_неизвестный_вопрос_ведёт_в_telegram(client, monkeypatch):
+    import backend.app as app_module
+
+    monkeypatch.setattr(app_module, "search_similar", lambda *args, **kwargs: [])
+
+    response = client.post("/chat", json={"message": "Расскажите про квантовую физику"})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["context"] == []
+    assert app_module.IVAN_TELEGRAM in payload["answer"]
+    assert "не знаю" not in payload["answer"].lower()
+
+
+def test_chat_игнорирует_поддельный_x_forwarded_for(client, monkeypatch):
+    import backend.app as app_module
+
+    keys = []
+    monkeypatch.setattr(app_module._rate_limiter, "allow", lambda key: keys.append(key) or True)
+
+    response = client.post(
+        "/chat",
+        headers={"X-Forwarded-For": "203.0.113.7"},
+        json={"message": "Привет"},
+    )
+    assert response.status_code == 200
+    # Без доверенного прокси uvicorn не подменяет адрес клиента заголовком.
+    assert len(keys) == 1
+    assert keys[0] != "203.0.113.7"
 
 
 # --------------------------------------------------------------------------
@@ -390,3 +442,62 @@ def test_картинки_отдаются(client):
     response = client.get("/images/momentum-1.png")
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("image/")
+
+
+def test_original_knowledge_and_local_fallback(client):
+    from backend import app, build_index, rag_index
+
+    questions = build_index.load_txt_documents(rag_index.DATA_DIR)
+    technologies = load_tech_stack(rag_index.TECH_JSON_PATH)
+    assert (len(questions), len(technologies)) == (49, 32)
+    assert isinstance(app.embedding_function, rag_index.LocalEmbeddingFunction)
+    assert len(app.embedding_function(["Python"])[0]) == 1536
+    expected = {(d["source"], d["question"], d["answer"]) for d in questions + technologies}
+    indexed = app.collection.get(include=["metadatas"])["metadatas"]
+    assert len(indexed) == 81
+    assert {(d["source"], d["question"], d["answer"]) for d in indexed} == expected
+    assert client.get("/health").json()["llm_configured"] is False
+    question = questions[0]
+    result = client.post("/chat", json={"message": question["question"]}).json()
+    assert result["answer"] == question["answer"]
+    assert history_store.load_history(result["session_id"])[-1]["content"] == result["answer"]
+
+
+def test_index_startup_build_reuse_and_version_change(tmp_path, monkeypatch):
+    from backend import app, build_index
+
+    directory = tmp_path / "chroma"
+    monkeypatch.setattr(app, "CHROMA_DIR", str(directory))
+    monkeypatch.setattr(build_index, "CHROMA_DIR", str(directory))
+    calls = []
+    build = build_index.main
+
+    def counted_build():
+        calls.append(True)
+        build()
+
+    monkeypatch.setattr(build_index, "main", counted_build)
+    assert not directory.exists()
+    assert app._load_or_build_index().count() == 81
+    reopened = app._load_or_build_index()
+    assert reopened.count() == 81 and len(calls) == 1
+    reopened.modify(metadata={"local_embedding_version": "old-test-version"})
+    rebuilt = app._load_or_build_index()
+    assert len(calls) == 2 and rebuilt.count() == 81
+    assert rebuilt.metadata["local_embedding_version"] == build_index.LOCAL_EMBEDDING_VERSION
+
+
+def test_index_unavailable_at_runtime(client, monkeypatch):
+    from backend import app
+
+    class Unavailable:
+        def count(self):
+            raise RuntimeError("index unavailable")
+
+        def query(self, **kwargs):
+            raise RuntimeError("index unavailable")
+
+    monkeypatch.setattr(app, "collection", Unavailable())
+    assert client.get("/health").status_code == 503
+    result = client.post("/chat", json={"message": "Python"}).json()
+    assert result["context"] == [] and app.IVAN_TELEGRAM in result["answer"]

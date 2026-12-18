@@ -1,3 +1,16 @@
+(function pauseCardHoverDuringScroll() {
+  var root = document.documentElement;
+  var timer;
+  window.addEventListener("scroll", function () {
+    if (timer === undefined) root.classList.add("is-scrolling");
+    clearTimeout(timer);
+    timer = setTimeout(function () {
+      root.classList.remove("is-scrolling");
+      timer = undefined;
+    }, 140);
+  }, { passive: true });
+})();
+
 // ============================================================
 // FIX 1 — collapse long skill-tag lists behind a "show more" toggle.
 // Progressive enhancement: if this script fails to run, the full

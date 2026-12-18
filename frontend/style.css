@@ -110,9 +110,9 @@ img {
   pointer-events: none;
 }
 
-.hero:hover,
-.section:hover,
-.footer:hover {
+:where(:root:not(.is-scrolling)) :is(
+  .hero, .section, .footer
+):hover {
   transform: translate3d(0, -4px, 0);
   border-color: var(--border-strong);
   box-shadow:
@@ -456,7 +456,7 @@ img {
   100% { transform: scale(1.35); opacity: 0; }
 }
 
-.hero-step:hover { transform: translateY(-2px); }
+:where(:root:not(.is-scrolling)) .hero-step:hover { transform: translateY(-2px); }
 
 .hero__metrics {
   display: grid;
@@ -514,19 +514,9 @@ img {
     border-color 0.32s ease;
 }
 
-.hero-metric:hover,
-.about__item:hover,
-.tools-panel:hover,
-.tools-visual:hover,
-.mini-window:hover,
-.skill-category:hover,
-.trajectory-card:hover,
-.work-card:hover,
-.expertise-card:hover,
-.expertise-footer:hover,
-.card:hover,
-.education-card:hover,
-.logo-card:hover {
+:where(:root:not(.is-scrolling)) :is(
+  .hero-metric, .about__item, .tools-panel, .tools-visual, .mini-window, .skill-category, .trajectory-card, .work-card, .expertise-card, .expertise-footer, .card, .education-card, .logo-card
+):hover {
   transform: translate3d(0, -4px, 0);
   border-color: var(--border-strong);
   box-shadow:
@@ -1052,7 +1042,7 @@ img {
   opacity: 0.75;
 }
 
-.skill-cloud li:hover {
+:where(:root:not(.is-scrolling)) .skill-cloud li:hover {
   transform: translate3d(0, -2px, 0);
   border-color: rgba(191, 244, 255, 0.28);
   box-shadow:
@@ -1163,7 +1153,7 @@ img {
   height: 13px;
   transition: transform 0.18s ease;
 }
-.work-card:hover .work-card__link-hint svg {
+:where(:root:not(.is-scrolling)) .work-card:hover .work-card__link-hint svg {
   transform: translate(2px, -2px);
 }
 
@@ -1783,14 +1773,9 @@ img {
 }
 
 /* Tier A — content panels glide forward */
-.about__item:hover,
-.card:hover,
-.work-card:hover,
-.expertise-card:hover,
-.trajectory-card:hover,
-.hero-metric:hover,
-.tools-panel:hover,
-.mini-window:hover {
+:where(:root:not(.is-scrolling)) :is(
+  .about__item, .card, .work-card, .expertise-card, .trajectory-card, .hero-metric, .tools-panel, .mini-window
+):hover {
   transform: translateY(-9px) scale(1.032);
   border-color: rgba(191, 244, 255, 0.45);
   box-shadow:
@@ -1801,9 +1786,9 @@ img {
 }
 
 /* Tier B — small tiles & chips pop a touch more */
-.logo-card:hover,
-.stack-axis__item:hover,
-.edu-chip:hover {
+:where(:root:not(.is-scrolling)) :is(
+  .logo-card, .stack-axis__item, .edu-chip
+):hover {
   transform: translateY(-5px) scale(1.07);
   border-color: rgba(191, 244, 255, 0.52);
   box-shadow:
@@ -1920,17 +1905,9 @@ img {
   }
 
   /* keep hover non-motion for reduced-motion users */
-  .about__item:hover,
-  .card:hover,
-  .work-card:hover,
-  .expertise-card:hover,
-  .trajectory-card:hover,
-  .hero-metric:hover,
-  .tools-panel:hover,
-  .mini-window:hover,
-  .logo-card:hover,
-  .stack-axis__item:hover,
-  .edu-chip:hover {
+  :where(:root:not(.is-scrolling)) :is(
+    .about__item, .card, .work-card, .expertise-card, .trajectory-card, .hero-metric, .tools-panel, .mini-window, .logo-card, .stack-axis__item, .edu-chip
+  ):hover {
     transform: none;
   }
 }

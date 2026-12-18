@@ -6,5 +6,7 @@ __pycache__/
 data/chroma_db/
 data/sessions.db
 data/sessions.db-*
+dialogs.db
+docker-logs.txt
 .pytest_cache/
 .idea/
